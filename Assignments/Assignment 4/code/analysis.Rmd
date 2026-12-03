@@ -411,6 +411,12 @@ $$
 
 Thus, a participant one standard deviation above the mean has a `r format_prob(delighted_prob)`\% probability of being delighted with life as a whole and a `r format_prob(lower_prob)`\% probability of giving a lower response. Pleased is the most likely single category at this trait level (`r format_prob(prob_at_one[6])`\%).
 
+# Code
+
+The complete R code used for this analysis can be found here:
+
+[GitHub Repository](https://github.com/FelixYLiu/STAT-35800-Statistical-Applications/blob/main/Assignments/Assignment%204/code/analysis.Rmd)
+
 \clearpage
 
 # Appendix
