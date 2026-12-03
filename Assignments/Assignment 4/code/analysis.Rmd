@@ -1,0 +1,446 @@
+---
+title: "Assignment 4"
+author: "Felix Liu"
+
+output:
+  pdf_document:
+    latex_engine: xelatex
+
+colorlinks: true
+linkcolor: blue
+urlcolor: blue
+citecolor: blue
+
+knit: (function(inputFile, encoding) { out <- rmarkdown::render(inputFile, encoding = encoding); dest_dir <- file.path(dirname(inputFile), "..", "output"); dir.create(dest_dir, showWarnings = FALSE, recursive = TRUE); dest <- file.path(dest_dir, basename(out)); file.copy(out, dest, overwrite = TRUE); unlink(out); normalizePath(dest, winslash = "/") })
+
+header-includes:
+  - \usepackage{amsmath}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{titling}
+  - \setlength{\droptitle}{-1.5cm}
+---
+
+```{r initialize, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 2.8,
+  fig.pos = "H",
+  out.width = "94%"
+)
+
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(tidyr)
+library(mirt)
+
+# Work around TinyTeX same-file copy issue on Windows
+latex_tmp <- normalizePath(tempdir(), winslash = "/", mustWork = TRUE)
+options(
+  tinytex.output_dir = latex_tmp,
+  tinytex.engine_args = shQuote(paste0("--output-directory=", latex_tmp))
+)
+
+format_est <- function(x) sprintf("%.2f", x)
+format_prob <- function(p) sprintf("%.1f", 100 * p)
+```
+
+```{r clean-data, include=FALSE}
+binary_data <- read.csv("../data/QOL_binary.csv")
+ordinal_data <- read.csv("../data/QOL_ordinal.csv")
+
+# Item labels in questionnaire order from Gibbons (2021), Tables 1 and 2.
+item_names <- data.frame(
+  ID = paste0("q", 1:35),
+  Item = c(
+    "Life as a whole",
+    "Family", "Amount of family contact", "Interaction with family",
+    "General family stuff",
+    "Total money you get", "Amount you pay for basic needs",
+    "Financial well-being", "Money for fun",
+    "Health in general", "Medical care", "How often you see a doctor",
+    "Talking to a therapist", "Physical condition", "Emotional well-being",
+    "Way you spend free time", "Amount of free time", "Chance to enjoy time",
+    "Amount of fun", "Amount of relaxation", "Pleasure from TV",
+    "Living arrangements", "Food", "Privacy", "Amount of freedom",
+    "Prospect of staying",
+    "Neighborhood safety", "Safe at home", "Police access",
+    "Protection from robbery or attack", "Personal safety",
+    "Doing things with others", "Time with others", "Social interactions",
+    "People in general"
+  )
+) %>%
+  mutate(Label = paste0(Item, " (", toupper(ID), ")"))
+
+response_labels <- c(
+  "Terrible", "Unhappy", "Mostly dissatisfied", "Mixed",
+  "Mostly satisfied", "Pleased", "Delighted"
+)
+
+stopifnot(
+  identical(names(binary_data), item_names$ID),
+  identical(names(ordinal_data), item_names$ID),
+  !anyNA(ordinal_data),
+  all(as.matrix(ordinal_data) %in% 1:7),
+  identical(binary_data == 1, ordinal_data >= 5),
+  all(as.matrix(binary_data) %in% 0:1)
+)
+
+fit_irt <- function(data, model, itemtype) {
+  fit <- mirt(
+    data, model, itemtype = itemtype,
+    quadpts = 81,
+    TOL = 1e-5,
+    technical = list(NCYCLES = 2000),
+    verbose = FALSE
+  )
+  stopifnot(extract.mirt(fit, "converged"))
+  fit
+}
+
+get_item_estimates <- function(fit) {
+  coef(fit, IRTpars = TRUE, simplify = TRUE)$items %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("ID") %>%
+    left_join(item_names, by = "ID")
+}
+
+theta_grid <- seq(-4, 4, by = 0.02)
+
+plot_icc <- function(items) {
+  curves <- items %>%
+    select(Label, a, b) %>%
+    crossing(theta = theta_grid) %>%
+    mutate(
+      Probability = plogis(a * (theta - b)),
+      Label = factor(Label, levels = items$Label)
+    )
+
+  ggplot(curves, aes(x = theta, y = Probability, color = Label, linetype = Label)) +
+    geom_hline(yintercept = 0.5, color = "grey75", linetype = "dotted") +
+    geom_line(linewidth = 1) +
+    scale_color_manual(values = c("steelblue", "firebrick", "darkgreen")) +
+    scale_linetype_manual(values = c("solid", "longdash", "dotdash")) +
+    scale_x_continuous(breaks = seq(-4, 4, by = 2)) +
+    scale_y_continuous(breaks = seq(0, 1, by = 0.25), limits = c(0, 1)) +
+    labs(
+      x = "Latent life satisfaction",
+      y = "Probability of satisfaction",
+      color = NULL,
+      linetype = NULL
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+}
+```
+
+# 1-Parameter Logistic Model
+
+The data come from Lehman's Quality of Life Interview for the chronically mentally ill. Each item is rated from 1 (terrible) to 7 (delighted), with category 4 indicating a mix of satisfaction and dissatisfaction. In the binary data, scores of 5 through 7 are coded as satisfied ($Y_{ij}=1$), and scores of 1 through 4 are coded as $Y_{ij}=0$.
+
+Let $b_j$ be the difficulty of item $j$ and let $a>0$ be the common discrimination parameter. The 1-PL model is
+
+$$
+\operatorname{logit}\{\mathbb{P}(Y_{ij}=1\mid\theta_i)\}
+=a(\theta_i-b_j).
+$$
+
+When $\theta_i=b_j$, the fitted probability of satisfaction is 0.5. Thus, a lower $b_j$ means that less overall life satisfaction is needed to reach a 50\% chance of reporting satisfaction on the item.
+
+```{r fit-1pl, include=FALSE}
+# Estimate one discrimination parameter shared by all 35 items.
+common_slope <- mirt.model("
+  Satisfaction = 1-35
+  CONSTRAIN = (1-35, a1)
+")
+model_1pl <- fit_irt(binary_data, common_slope, "2PL")
+
+difficulty_1pl <- get_item_estimates(model_1pl) %>%
+  arrange(b)
+icc_1pl <- difficulty_1pl %>%
+  slice(match(c("q1", first(ID), last(ID)), ID))
+
+common_a <- first(difficulty_1pl$a)
+test_se <- 1 / sqrt(testinfo(model_1pl, matrix(c(-2, 0, 2), ncol = 1)))
+```
+
+The easiest item is `r icc_1pl$Label[2]` ($b=`r format_est(icc_1pl$b[2])`$), and the hardest is `r icc_1pl$Label[3]` ($b=`r format_est(icc_1pl$b[3])`$). `r icc_1pl$Label[1]` falls between the two ($b=`r format_est(icc_1pl$b[1])`$). All three curves have the same shape because they share a slope. The Food curve is furthest to the left and has the highest fitted probability at any given $\theta$.
+
+```{r icc-1pl, fig.height=2.55, fig.cap="1-PL item characteristic curves for global satisfaction, Food, and Financial well-being."}
+plot_icc(icc_1pl)
+```
+
+The estimated common discrimination is $\hat a=`r format_est(common_a)`$. A one-standard-deviation increase in $\theta$ multiplies the odds of satisfaction by $e^{\hat a}=`r format_est(exp(common_a))`$ for every item. The conditional standard error is `r format_est(test_se[2])` at $\theta=0$, compared with `r format_est(test_se[1])` at $\theta=-2$ and `r format_est(test_se[3])` at $\theta=2$. At the high end, most fitted probabilities are close to 1, so the items have less information to distinguish respondents.
+
+\newpage
+
+# 2-Parameter Logistic Model
+
+The 2-PL model allows the discrimination parameter to vary across items. Let $a_j>0$ be the discrimination of item $j$. The model becomes
+
+$$
+\operatorname{logit}\{\mathbb{P}(Y_{ij}=1\mid\theta_i)\}
+=a_j(\theta_i-b_j).
+$$
+
+The interpretation of $b_j$ is the same as in the 1-PL model. The slope of the probability curve at $b_j$ is $a_j/4$, so items with larger $a_j$ distinguish more sharply between people near their respective difficulties.
+
+```{r fit-2pl, include=FALSE}
+model_2pl <- fit_irt(binary_data, 1, "2PL")
+items_2pl <- get_item_estimates(model_2pl)
+
+difficulty_2pl <- items_2pl %>%
+  arrange(b)
+icc_2pl_difficulty <- difficulty_2pl %>%
+  slice(match(c("q1", first(ID), last(ID)), ID))
+
+discrimination_2pl <- items_2pl %>%
+  arrange(desc(a))
+icc_2pl_discrimination <- discrimination_2pl %>%
+  slice(c(1, n()))
+```
+
+## Item Difficulty
+
+As with the 1-PL model, the easiest item is `r icc_2pl_difficulty$Label[2]` ($b=`r format_est(icc_2pl_difficulty$b[2])`$) and the hardest is `r icc_2pl_difficulty$Label[3]` ($b=`r format_est(icc_2pl_difficulty$b[3])`$). `r icc_2pl_difficulty$Label[1]` reaches 0.5 at $\theta=`r format_est(icc_2pl_difficulty$b[1])`$. Its curve is steeper than both of the other curves because it has a higher discrimination estimate. The full difficulty rankings for both models are in the appendix.
+
+```{r icc-2pl-difficulty, fig.height=2.4, fig.cap="2-PL item characteristic curves for global satisfaction, Food, and Financial well-being."}
+plot_icc(icc_2pl_difficulty) + labs(y = "Pr(satisfied)")
+```
+
+## Item Discrimination
+
+The best discriminating item is `r icc_2pl_discrimination$Label[1]` ($a=`r format_est(icc_2pl_discrimination$a[1])`$), and the worst is `r icc_2pl_discrimination$Label[2]` ($a=`r format_est(icc_2pl_discrimination$a[2])`$). Near each item's midpoint, the same change in $\theta$ leads to a larger increase in the probability of satisfaction for Life as a whole.
+
+```{r icc-2pl-discrimination, fig.height=2.2, fig.cap="2-PL item characteristic curves for the strongest and weakest discriminating items."}
+plot_icc(icc_2pl_discrimination) + labs(y = "Pr(satisfied)")
+```
+
+\newpage
+
+## Specific Objectivity
+
+Under the 1-PL model, the log-odds difference between two participants on the same item is $a(\theta_i-\theta_{i'})$, which is independent of the item. Similarly, the log-odds difference between items $j$ and $k$ for the same participant is $a(b_k-b_j)$, independent of the participant's $\theta$.
+
+However, the 2-PL model does not have this property in general. The participant comparison becomes $a_j(\theta_i-\theta_{i'})$, and the item comparison becomes $(a_j-a_k)\theta_i-a_jb_j+a_kb_k$. Both comparisons now depend on which items or participants are used when the slopes differ.
+
+```{r discrimination-crossing, include=FALSE}
+crossing_theta <- with(
+  icc_2pl_discrimination,
+  (a[1] * b[1] - a[2] * b[2]) / (a[1] - a[2])
+)
+odds_multipliers <- exp(icc_2pl_discrimination$a)
+```
+
+Specific objectivity is violated for Life as a whole and Health in general. A one-unit increase in $\theta$ multiplies the odds of satisfaction by `r format_est(odds_multipliers[1])` for Life as a whole and by `r format_est(odds_multipliers[2])` for Health in general. The curves cross at $\theta\approx`r format_est(crossing_theta)`$. Below that point, satisfaction with Health in general is more probable, and above that point, satisfaction with Life as a whole is more probable.
+
+## Likelihood Ratio Test
+
+The 1-PL model is nested in the 2-PL model under the null hypothesis $H_0\!: a_1=\cdots=a_{35}$. The 2-PL model estimates 35 discrimination parameters instead of 1, so there are 34 degrees of freedom. Both models use the same binary responses and latent scale.
+
+```{r likelihood-ratio-test, results='asis'}
+loglik <- c(as.numeric(logLik(model_1pl)), as.numeric(logLik(model_2pl)))
+n_items <- ncol(binary_data)
+n_parameters <- c(n_items + 1, 2 * n_items)
+lrt_df <- diff(n_parameters)
+lrt_stat <- 2 * diff(loglik)
+lrt_p <- pchisq(lrt_stat, df = lrt_df, lower.tail = FALSE)
+
+data.frame(
+  Model = c("1-PL (common discrimination)", "2-PL (item-specific discrimination)"),
+  Parameters = n_parameters,
+  LogLik = loglik,
+  AIC = -2 * loglik + 2 * n_parameters
+) %>%
+  kable(
+    format = "latex", booktabs = TRUE, digits = 2,
+    col.names = c("Model", "Parameters", "Log Likelihood", "AIC"),
+    caption = "Comparison of the Binary 1-PL and 2-PL Models"
+  ) %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 10)
+```
+
+The likelihood ratio statistic is $\chi^2(`r lrt_df`)=`r format_est(lrt_stat)`$ ($p`r format.pval(lrt_p, digits = 3, eps = 0.001)`$). Thus, the common-discrimination assumption is rejected.
+
+\newpage
+
+# Graded Response Model
+
+Now, the ordinal model uses all seven response categories. Let $Y_{ij}\in\{1,\ldots,7\}$ be the response of participant $i$ to item $j$. Let $\theta_i$ denote participant $i$'s latent life satisfaction, measured on a scale with mean 0 and standard deviation 1. For boundary $k=1,\ldots,6$, define
+
+$$
+\begin{aligned}
+B_{jk}(\theta_i)
+&=\mathbb{P}(Y_{ij}\ge k+1\mid\theta_i)\\
+&=\frac{1}{1+\exp\{-a_j(\theta_i-b_{jk})\}}.
+\end{aligned}
+$$
+
+Here, $a_j$ is the item discrimination, shared by the six boundaries for that item. The ordered thresholds $b_{j1}<\cdots<b_{j6}$ indicate where the probability of reaching category $k+1$ or higher is 0.5. Setting $B_{j0}=1$ and $B_{j7}=0$, the probability of responding in exactly category $c$ is
+
+$$
+\mathbb{P}(Y_{ij}=c\mid\theta_i)=B_{j,c-1}(\theta_i)-B_{jc}(\theta_i),
+\qquad c=1,\ldots,7.
+$$
+
+```{r fit-graded-response, include=FALSE}
+model_graded <- fit_irt(ordinal_data, 1, "graded")
+items_graded <- get_item_estimates(model_graded)
+
+best_graded <- items_graded %>%
+  slice_max(a, n = 1)
+hardest_delighted <- items_graded %>%
+  slice_max(b6, n = 1)
+global_graded <- items_graded %>%
+  filter(ID == "q1")
+
+global_thresholds <- unlist(global_graded[paste0("b", 1:6)], use.names = FALSE)
+boundary_probs <- function(theta) {
+  plogis(global_graded$a * outer(theta, global_thresholds, "-"))
+}
+category_probs <- function(boundary) {
+  cbind(1, boundary) - cbind(boundary, 0)
+}
+
+boundary_labels <- paste0(response_labels[-1], " or higher")
+boundary_labels[6] <- "Delighted"
+boundary_grid <- boundary_probs(theta_grid) %>%
+  as.data.frame() %>%
+  setNames(boundary_labels) %>%
+  mutate(theta = theta_grid) %>%
+  pivot_longer(-theta, names_to = "Response", values_to = "Probability") %>%
+  mutate(Response = factor(Response, levels = boundary_labels))
+
+category_grid <- category_probs(boundary_probs(theta_grid)) %>%
+  as.data.frame() %>%
+  setNames(response_labels) %>%
+  mutate(theta = theta_grid) %>%
+  pivot_longer(-theta, names_to = "Response", values_to = "Probability") %>%
+  mutate(Response = factor(Response, levels = response_labels))
+
+prob_at_one <- drop(category_probs(boundary_probs(1)))
+delighted_prob <- prob_at_one[7]
+lower_prob <- sum(prob_at_one[1:6])
+
+stopifnot(
+  all(diff(global_thresholds) > 0),
+  isTRUE(all.equal(
+    prob_at_one,
+    drop(unname(probtrace(extract.item(model_graded, 1), matrix(1, ncol = 1))))
+  )),
+  abs(sum(prob_at_one) - 1) < 1e-10
+)
+```
+
+The best discriminating item is `r best_graded$Label` ($a=`r format_est(best_graded$a)`$). The item that is most difficult to be delighted with is `r hardest_delighted$Label` ($b_{j6}=`r format_est(hardest_delighted$b6)`$). Financial well-being (Q8) had the highest threshold for giving a satisfied response in the binary data.
+
+## Boundary Characteristic Curves
+
+For Life as a whole (Q1), each curve gives the probability of reaching a category or higher. For example, the curve for mostly satisfied or higher crosses 0.5 at $\theta=`r format_est(global_graded$b4)`$. The curve for delighted crosses 0.5 at $\theta=`r format_est(global_graded$b6)`$, so a higher level of overall life satisfaction is needed for the same chance of reaching the top category. All six boundaries have the same discrimination parameter and differ in their locations on the $\theta$ scale.
+
+```{r plot-ordinal-curves, include=FALSE}
+response_colors <- c(
+  "steelblue", "#007D79", "#906200", "#6350A4",
+  "#9C3374", "#B64B00", "firebrick"
+)
+response_lines <- c(
+  "solid", "longdash", "twodash", "dashed", "dotdash", "longdash", "solid"
+)
+
+plot_response <- function(data, colors, linetypes, y_label) {
+  ggplot(data, aes(x = theta, y = Probability, color = Response, linetype = Response)) +
+    scale_color_manual(
+      values = colors,
+      guide = guide_legend(nrow = 2, byrow = TRUE)
+    ) +
+    scale_linetype_manual(
+      values = linetypes,
+      guide = guide_legend(nrow = 2, byrow = TRUE)
+    ) +
+    scale_x_continuous(breaks = seq(-4, 4, by = 2)) +
+    scale_y_continuous(breaks = seq(0, 1, by = 0.25), limits = c(0, 1)) +
+    labs(
+      x = "Latent life satisfaction",
+      y = y_label,
+      color = NULL,
+      linetype = NULL
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+}
+```
+
+```{r bcc-global, fig.height=3.1, fig.cap="Boundary characteristic curves for Life as a whole (Q1)."}
+plot_response(
+  boundary_grid, response_colors[-1], response_lines[-1],
+  "Cumulative probability"
+) +
+  geom_hline(yintercept = 0.5, color = "grey75", linetype = "dotted") +
+  geom_line(linewidth = 1)
+```
+
+\newpage
+
+## Category Characteristic Curves
+
+Each curve now shows the probability of a single response category for Life as a whole (Q1). Terrible is most likely at low $\theta$, while delighted is most likely at high $\theta$. The probabilities of the middle categories peak in between and decrease as participants become more likely to select a higher category.
+
+```{r ccc-global, fig.height=3.1, fig.cap="Category characteristic curves for Life as a whole (Q1). The vertical line marks $\\theta=1$ and the red point gives the probability of delighted at that value."}
+plot_response(
+  category_grid, response_colors, response_lines,
+  "Category probability"
+) +
+  geom_vline(xintercept = 1, color = "grey50", linetype = "dotted") +
+  geom_line(linewidth = 1) +
+  annotate("point", x = 1, y = delighted_prob, color = "firebrick", size = 2.5)
+```
+
+At $\theta=1$, the estimated probability of responding delighted is
+
+$$
+\mathbb{P}(Y_{i1}=7\mid\theta_i=1)
+=\frac{1}{1+\exp\{-\hat a_1(1-\hat b_{16})\}}
+\approx `r sprintf("%.3f", delighted_prob)`.
+$$
+
+Thus, a participant one standard deviation above the mean has a `r format_prob(delighted_prob)`\% probability of being delighted with life as a whole and a `r format_prob(lower_prob)`\% probability of giving a lower response. Pleased is the most likely single category at this trait level (`r format_prob(prob_at_one[6])`\%).
+
+\clearpage
+
+# Appendix
+
+```{r difficulty-rankings, results='asis'}
+data.frame(
+  Item_1PL = difficulty_1pl$Label,
+  B_1PL = difficulty_1pl$b,
+  Item_2PL = difficulty_2pl$Label,
+  B_2PL = difficulty_2pl$b
+) %>%
+  kable(
+    format = "latex", booktabs = TRUE, digits = 3,
+    col.names = c("1-PL Item", "$b$", "2-PL Item", "$b$"),
+    escape = FALSE,
+    caption = "Binary Item Difficulties, Sorted from Easiest to Hardest"
+  ) %>%
+  kable_styling(latex_options = c("HOLD_position", "striped"), font_size = 8)
+```
+
+\newpage
+
+```{r discrimination-rankings, results='asis'}
+discrimination_2pl %>%
+  select(Label, a, b) %>%
+  kable(
+    format = "latex", booktabs = TRUE, digits = 3,
+    col.names = c("Item", "$a$", "$b$"),
+    escape = FALSE,
+    caption = "Binary 2-PL Item Estimates, Sorted from Highest to Lowest Discrimination"
+  ) %>%
+  kable_styling(latex_options = c("HOLD_position", "striped"), font_size = 8)
+```
