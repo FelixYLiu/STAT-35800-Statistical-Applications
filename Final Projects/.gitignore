@@ -1,0 +1,13 @@
+# Large public-source caches and reproducible numerical fit caches stay local.
+/data/raw/
+/output/models/
+/output/logs/
+/code/analysis_files/
+/code/analysis.knit.md
+/code/analysis.utf8.md
+/code/analysis.tex
+/code/analysis.log
+/code/analysis.pdf
+/code/analysis.html
+/code/__pycache__/
+/tmp/

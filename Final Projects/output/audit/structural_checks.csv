@@ -1,0 +1,7 @@
+check,passed
+unique county-election,TRUE
+four observed elections per county,TRUE
+correct ACS lag,TRUE
+correct unemployment lag,TRUE
+race composition sums to one,TRUE
+within centering,TRUE

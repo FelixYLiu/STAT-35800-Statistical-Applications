@@ -1,0 +1,19 @@
+year,exclusion_reason,N
+2012,Bedford county/city boundary change,2
+2012,Eligible,3096
+2012,Incomplete four-election panel,2
+2012,Outside primary geographic scope (AK/HI/DC/CT or other),54
+2016,Bedford county/city boundary change,2
+2016,Eligible,3096
+2016,Incomplete four-election panel,2
+2016,Outside primary geographic scope (AK/HI/DC/CT or other),54
+2020,Bedford county/city boundary change,1
+2020,Eligible,3096
+2020,Incomplete four-election panel,1
+2020,Missing or unusable observed covariate,1
+2020,Outside primary geographic scope (AK/HI/DC/CT or other),54
+2024,Bedford county/city boundary change,1
+2024,Eligible,3096
+2024,Incomplete four-election panel,1
+2024,Missing or unusable observed covariate,1
+2024,Outside primary geographic scope (AK/HI/DC/CT or other),54

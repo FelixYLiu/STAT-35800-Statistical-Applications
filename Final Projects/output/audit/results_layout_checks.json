@@ -1,0 +1,122 @@
+{
+  "pages": 18,
+  "pdf_bytes": 261586,
+  "figures": {
+    "1": [
+      2
+    ],
+    "2": [
+      3
+    ],
+    "3": [
+      3
+    ],
+    "4": [
+      7
+    ],
+    "5": [
+      9
+    ],
+    "6": [
+      11
+    ],
+    "7": [
+      13
+    ],
+    "8": [
+      14
+    ],
+    "9": [
+      15
+    ]
+  },
+  "tables": {
+    "1": [
+      1
+    ],
+    "2": [
+      2
+    ],
+    "3": [
+      3
+    ],
+    "4": [
+      6
+    ],
+    "5": [
+      7
+    ],
+    "6": [
+      9
+    ],
+    "7": [
+      10
+    ],
+    "8": [
+      12
+    ],
+    "9": [
+      18
+    ],
+    "10": [
+      18
+    ]
+  },
+  "figure3_commentary": [
+    3
+  ],
+  "mixed_effects": [
+    4
+  ],
+  "figure4_table5_commentary": [
+    8
+  ],
+  "secondary_preview": [
+    8
+  ],
+  "figure5_description": [
+    9
+  ],
+  "figure5_observed_range_description": [
+    9
+  ],
+  "table6_commentary": [
+    9
+  ],
+  "primary_parameter_panel": [
+    6
+  ],
+  "secondary_parameter_panel": [
+    10
+  ],
+  "figure8_commentary": [
+    14
+  ],
+  "discussion": [
+    15
+  ],
+  "discussion_end": [
+    15
+  ],
+  "page_text_lengths": [
+    2608,
+    1616,
+    1238,
+    2959,
+    1744,
+    1953,
+    1578,
+    2490,
+    1729,
+    2102,
+    1836,
+    2857,
+    1302,
+    608,
+    2450,
+    1522,
+    3622,
+    1958
+  ],
+  "unchanged_model_caches": 12
+}

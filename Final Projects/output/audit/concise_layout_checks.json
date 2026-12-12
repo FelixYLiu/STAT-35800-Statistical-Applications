@@ -1,0 +1,47 @@
+{
+  "pages": 19,
+  "pdf_bytes": 265146,
+  "figures": {
+    "1": 3,
+    "2": 3,
+    "3": 4,
+    "4": 7,
+    "5": 9,
+    "6": 11,
+    "7": 13,
+    "8": 14,
+    "9": 15
+  },
+  "figure_4_coefficient_table_page": 7,
+  "mixed_section_page": 4,
+  "other_major_section_start_pages": {
+    "Fixed Effects and Estimated Voting Patterns": 7,
+    "Secondary Analysis: Changing Racial-Composition Associations": 10,
+    "Random Effects and the Broader Electoral Environment": 12,
+    "Diagnostics and Model Limitations": 15,
+    "Discussion": 16,
+    "Sources & Reproducibility": 17,
+    "Appendix: Data and Source Notes for Review": 18
+  },
+  "page_text_lengths": [
+    2608,
+    1629,
+    822,
+    1733,
+    3054,
+    1481,
+    1654,
+    3565,
+    1840,
+    1750,
+    1977,
+    2957,
+    1302,
+    798,
+    1458,
+    1572,
+    1522,
+    3622,
+    1778
+  ]
+}

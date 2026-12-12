@@ -1,0 +1,38 @@
+{
+  "pages": 21,
+  "pdf_bytes": 287943,
+  "html_figures": 9,
+  "major_section_pages": {
+    "Mixed-Effects Models": 6,
+    "Fixed Effects and Estimated Voting Patterns": 8,
+    "Secondary Analysis: Changing Racial-Composition Associations": 12,
+    "Random Effects and the Broader Electoral Environment": 14,
+    "Diagnostics and Model Limitations": 17,
+    "Discussion": 18,
+    "Sources & Reproducibility": 19,
+    "Appendix: Data and Source Notes for Review": 20
+  },
+  "page_text_lengths": [
+    2608,
+    2221,
+    409,
+    414,
+    394,
+    2895,
+    2489,
+    1246,
+    3181,
+    1725,
+    2561,
+    1764,
+    1977,
+    2957,
+    1302,
+    798,
+    1458,
+    3802,
+    1522,
+    3622,
+    1207
+  ]
+}

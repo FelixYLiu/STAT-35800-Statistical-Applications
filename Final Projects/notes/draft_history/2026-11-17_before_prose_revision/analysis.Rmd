@@ -1,0 +1,839 @@
+---
+title: "County Partisan Realignment, 2012-2024"
+subtitle: "Demographic Composition, Local Economic Conditions, and Mixed-Effects Models"
+author: "Felix Liu"
+date: "November 17, 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    keep_tex: true
+    fig_crop: false
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+fontsize: 11pt
+geometry: margin=0.85in
+colorlinks: true
+linkcolor: blue
+urlcolor: blue
+citecolor: blue
+knit: (function(inputFile, encoding) { out <- rmarkdown::render(inputFile, output_format = "pdf_document", encoding = encoding); dest_dir <- file.path(dirname(inputFile), "..", "output"); dir.create(dest_dir, showWarnings = FALSE, recursive = TRUE); dest <- file.path(dest_dir, basename(out)); if (!file.copy(out, dest, overwrite = TRUE)) stop("Could not copy the rendered report."); unlink(out); normalizePath(dest, winslash = "/") })
+header-includes:
+  - \usepackage{amsmath}
+  - \usepackage{amssymb}
+  - \usepackage{booktabs}
+  - \usepackage{caption}
+  - \usepackage{float}
+  - \usepackage{placeins}
+  - \usepackage{titling}
+  - \setlength{\droptitle}{-1.5cm}
+  - \raggedbottom
+---
+
+```{r initialize, include=FALSE}
+# EDIT THIS FILE for narrative, model formulas, tables, and every report plot.
+# Data download/cleaning helpers live beside it; no plotting script is sourced.
+source(if (file.exists("00_setup.R")) "00_setup.R" else "code/00_setup.R")
+# Knit beside this source file, then copy the self-contained result to output.
+# This follows the assignments and avoids Windows backslashes in figure paths.
+knitr::opts_knit$set(root.dir = file.path(project_root, "code"))
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                     fig.width = 7.2, fig.height = 4.2, fig.align = "center",
+                     out.width = "95%", fig.pos = "H", dev = "png", dpi = 180)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(lme4)
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+                  plot.title = element_text(face = "bold", size = 12),
+                  plot.caption = element_text(hjust = 0, size = 8)))
+number <- function(x, digits = 2) formatC(x, format = "f", digits = digits, big.mark = ",")
+integer_fmt <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+percent <- function(x, digits = 1) sprintf(paste0("%.", digits, "f"), 100 * x)
+report_table <- function(x, caption, digits = 3, long = FALSE) {
+  latex <- knitr::is_latex_output()
+  result <- knitr::kable(x, format = if (latex) "latex" else "html", digits = digits,
+                         booktabs = latex, longtable = latex && long,
+                         row.names = FALSE, caption = caption, escape = TRUE)
+  if (latex) {
+    result <- kableExtra::kable_styling(result,
+      latex_options = if (long) "repeat_header" else "HOLD_position",
+      position = "center", font_size = if (long) 8 else 9)
+  } else result <- kableExtra::kable_styling(result, full_width = FALSE)
+  result
+}
+```
+
+```{r load-observed-panel, include=FALSE}
+input_file <- file.path(project_root, "data/processed/county_panel.rds")
+if (!file.exists(input_file)) stop("Prepare observed inputs first: run code/02_prepare_data.R from the project root.")
+prepared <- readRDS(input_file)
+panel <- prepared$panel
+stopifnot(nrow(panel) > 10000, !anyDuplicated(panel[c("county_fips", "year")]))
+sample_flow <- prepared$sample_flow
+primary_counties <- length(unique(panel$county_fips))
+primary_states <- length(unique(panel$state))
+changing <- names(prepared$units)
+between_within_terms <- unlist(lapply(changing, function(x) paste0(x, c("_B", "_W"))))
+college_support <- panel %>% group_by(county_fips) %>%
+  summarise(college = mean(college), nonmetro = first(nonmetro), .groups = "drop") %>%
+  mutate(setting = ifelse(nonmetro == 1, "Nonmetro", "Metro"))
+college_ranges <- college_support %>% group_by(setting) %>%
+  summarise(Minimum = min(college), Maximum = max(college), Counties = n(),
+            AtLeast50 = sum(college >= 0.50), AtLeast60 = sum(college >= 0.60),
+            AtLeast70 = sum(college >= 0.70), .groups = "drop")
+write.csv(college_ranges, file.path(project_root, "output/audit/college_attainment_support.csv"), row.names = FALSE)
+```
+
+```{r fit-functions-and-models, include=FALSE}
+# Fit the models before the introduction so its reported contrast is computed at knit time.
+fit_model <- function(formula, data, label) {
+  # Prevent a cached model's formula from serializing the whole report environment.
+  environment(formula) <- baseenv()
+  vars <- all.vars(formula)
+  signature <- digest::digest(list(formula = paste(deparse(formula), collapse = " "), data = data[vars],
+    lme4 = as.character(packageVersion("lme4")), method = "ML",
+    implementation = paste(deparse(body(fit_model)), collapse = "\n")), algo = "sha256")
+  cache <- file.path(project_root, "output/models", paste0(label, ".rds"))
+  if (file.exists(cache)) {
+    saved <- tryCatch(readRDS(cache), error = function(e) NULL)
+    if (!is.null(saved) && identical(saved$signature, signature)) return(saved$fit)
+  }
+  captured <- character()
+  started <- proc.time()[3]
+  fit <- withCallingHandlers({
+    if (length(lme4::findbars(formula))) {
+      lme4::lmer(formula, data = data, REML = FALSE,
+                 control = lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 100000)))
+    } else lm(formula, data = data)
+  }, warning = function(w) {
+    captured <<- c(captured, conditionMessage(w)); invokeRestart("muffleWarning")
+  }, message = function(m) {
+    captured <<- c(captured, conditionMessage(m)); invokeRestart("muffleMessage")
+  })
+  saveRDS(list(signature = signature, fit = fit, warnings = captured,
+               elapsed_seconds = unname(proc.time()[3] - started)), cache)
+  fit
+}
+fixed_rhs <- paste(c("year", between_within_terms, "nonmetro"), collapse = " + ")
+ri <- "(1 | state) + (1 | county_fips)"
+rs <- "(1 | state) + (1 + cycle || county_fips)"
+state_shock <- paste(rs, "+ (1 | state_year)")
+model_formulas <- list(
+  M0 = as.formula("vote_logit ~ year"),
+  M1 = as.formula(paste("vote_logit ~ year +", ri)),
+  M2 = as.formula(paste("vote_logit ~", fixed_rhs, "+", ri)),
+  M3 = as.formula(paste("vote_logit ~", fixed_rhs, "+", rs)),
+  M4 = as.formula(paste("vote_logit ~", fixed_rhs, "+", state_shock)),
+  M5 = as.formula(paste("vote_logit ~", fixed_rhs, "+ year:college_B +", state_shock))
+)
+models <- lapply(names(model_formulas), function(label) fit_model(model_formulas[[label]], panel, label))
+names(models) <- names(model_formulas)
+working_fit <- models$M5
+model_labels <- c("Election indicators", "County/state intercepts", "Within/between covariates",
+                  "County time slopes", "State-election intercepts", "Education x election")
+model_comparison <- bind_rows(lapply(seq_along(models), function(i) {
+  fit <- models[[i]]
+  ll <- logLik(fit)
+  data.frame(Model = names(models)[i], Specification = model_labels[i], N = nobs(fit),
+             Parameters = attr(ll, "df"), LogLik = as.numeric(ll), AIC = AIC(fit), BIC = BIC(fit),
+             Singular = if (inherits(fit, "merMod")) isSingular(fit) else FALSE)
+}))
+stopifnot(length(unique(model_comparison$N)) == 1)
+parameter_labels <- c("2016 vs. 2012", "2020 vs. 2012", "2024 vs. 2012", "Residual SD",
+                      "State intercept SD", "County intercept SD", "County slope SD", "State-election SD")
+component_keys <- c("state (Intercept)", "county_fips (Intercept)", "county_fips cycle",
+                    "state_year (Intercept)")
+parameter_values <- vapply(models, function(fit) {
+  mixed <- inherits(fit, "merMod")
+  beta <- if (mixed) fixef(fit) else coef(fit)
+  random_sd <- rep(NA_real_, length(component_keys))
+  if (mixed) {
+    vc <- as.data.frame(VarCorr(fit))
+    keys <- paste(sub("\\.[0-9]+$", "", vc$grp), vc$var1)
+    random_sd <- vc$sdcor[match(component_keys, keys)]
+  }
+  c(unname(beta[c("year2016", "year2020", "year2024")]), sigma(fit), random_sd)
+}, numeric(length(parameter_labels)))
+parameter_comparison <- data.frame(Parameter = parameter_labels, parameter_values)
+write.csv(parameter_comparison, file.path(project_root, "output/audit/primary_parameter_comparison.csv"),
+          row.names = FALSE)
+fixed <- data.frame(Term = names(fixef(working_fit)), Estimate = unname(fixef(working_fit)),
+                    SE = sqrt(diag(as.matrix(vcov(working_fit)))), row.names = NULL)
+fixed <- transform(fixed, Lower = Estimate - 1.96 * SE, Upper = Estimate + 1.96 * SE)
+write.csv(fixed, file.path(project_root, "output/audit/M5_fixed_effects.csv"), row.names = FALSE)
+variance_components <- as.data.frame(VarCorr(working_fit))
+write.csv(variance_components, file.path(project_root, "output/audit/M5_variance_components.csv"), row.names = FALSE)
+diagnostics <- bind_rows(lapply(names(models)[-1], function(label) {
+  fit <- models[[label]]
+  data.frame(Model = label, Singular = isSingular(fit),
+             Optimizer = paste(fit@optinfo$conv$opt, collapse = "; "),
+             Messages = paste(unlist(fit@optinfo$conv$lme4$messages), collapse = "; "))
+}))
+write.csv(diagnostics, file.path(project_root, "output/audit/model_diagnostics.csv"), row.names = FALSE)
+```
+
+```{r prediction-functions, include=FALSE}
+fixed_profile <- function(years, college_values, nonmetro_values = 0) {
+  grid <- expand.grid(year_num = years, college = college_values, nonmetro = nonmetro_values)
+  for (term in between_within_terms) grid[[term]] <- 0
+  grid$college_B <- (grid$college - prepared$centers["college"]) / prepared$units["college"]
+  grid$year <- factor(grid$year_num, levels = levels(panel$year))
+  grid
+}
+fixed_design <- function(fit, newdata) {
+  tt <- delete.response(terms(lme4::nobars(formula(fit))))
+  x <- model.matrix(tt, newdata)
+  x[, names(fixef(fit)), drop = FALSE]
+}
+fixed_prediction <- function(fit, newdata) {
+  x <- fixed_design(fit, newdata)
+  eta <- as.vector(x %*% fixef(fit))
+  se <- sqrt(rowSums((x %*% as.matrix(vcov(fit))) * x))
+  transform(newdata, estimate = plogis(eta), lower = plogis(eta - 1.96 * se), upper = plogis(eta + 1.96 * se))
+}
+illustrative_profiles <- fixed_prediction(working_fit, fixed_profile(c(2012, 2024), c(0.20, 0.45)))
+illustrative_gaps <- illustrative_profiles %>%
+  arrange(college) %>% group_by(year_num) %>%
+  summarise(gap = 100 * diff(estimate), .groups = "drop")
+illustrative_share <- function(year, attainment) {
+  profile <- filter(illustrative_profiles, year_num == .env$year, college == .env$attainment)
+  percent(profile$estimate)
+}
+```
+
+# Introduction & Exploratory Analysis
+
+Did the education divide in presidential voting widen across U.S. counties between 2012 and 2024? I compare counties with different average college attainment after accounting for racial and ethnic composition, age, economic conditions, and differences across places and elections. The mixed-effects analysis distinguishes differences between counties from changes within the same county.
+
+The fitted gap in Democratic two-party vote share between otherwise comparable metro county profiles at 20% and 45% college attainment grew from `r number(illustrative_gaps$gap[illustrative_gaps$year_num == 2012], 1)` percentage points in 2012 to `r number(illustrative_gaps$gap[illustrative_gaps$year_num == 2024], 1)` in 2024 (Figure 5). The secondary analysis examines whether the gap still widens when the Black and Hispanic composition associations can vary by election.
+
+## Data and Measurement
+
+The primary dataset contains `r integer_fmt(nrow(panel))` county-election observations from `r integer_fmt(primary_counties)` counties in `r primary_states` states, covering the contiguous states except Connecticut. Each included county has all four elections and observed covariates. A balanced panel keeps the counties identical across elections and model comparisons.
+
+County election returns come from the MIT Election Data and Science Lab (MEDSL) 2000-2024 dataset. Demographic measures come from U.S. Census ACS five-year estimates, using the releases preceding each election as shown below. Income is expressed in 2022 dollars; unemployment is measured in the preceding year; metropolitan status is a fixed baseline classification. Supplementary sources, retrieval details, and geographic reconciliation are collected in the notes at the end for review.
+
+```{r timing-table, results='asis'}
+timing <- as.data.frame(prepared$timing)
+timing$`ACS measurement window` <- paste0(timing$acs_year - 4, "-", timing$acs_year)
+names(timing)[1:3] <- c("Election", "ACS release", "Unemployment year")
+report_table(timing[c(1, 2, 4, 3)], "Timing of the demographic and economic measures", digits = 0)
+```
+
+The outcome is Democratic share among Democratic plus Republican presidential votes. Third-party votes are outside this denominator. The analysis gives equal weight to county-election records, so it describes relationships among counties rather than among individual voters.
+
+The model uses the logit of a slightly adjusted two-party share. With observed Democratic and Republican totals $D$ and $R$, define
+
+$$
+p^*=\frac{D+0.5}{D+R+1},\qquad
+z=\log\left(\frac{p^*}{1-p^*}\right)
+=\log\left(\frac{D+0.5}{R+0.5}\right).
+$$
+
+The logit maps a bounded vote share onto the real line so county and state effects can be modeled additively. The symmetric half-count keeps the transformation finite if either party receives zero votes.
+
+```{r variable-definitions, results='asis'}
+definitions <- data.frame(
+  Measure = c("Democratic share", "College attainment", "Race/ethnicity", "Older adults",
+              "Household income", "Unemployment", "Nonmetro"),
+  Definition = c("Democratic / (Democratic + Republican votes)",
+    "Bachelor's degree or higher among residents age 25+",
+    "Non-Hispanic Black, Asian, other; Hispanic of any race",
+    "Age 65+ among residents age 18+", "Median household income in 2022 dollars",
+    "Previous-year county unemployment rate", "2003 RUCC codes 4-9 (codes 1-3 are metro)"))
+report_table(definitions, "Definitions of the main variables")
+```
+
+Non-Hispanic White share is omitted as the reference composition. Racial shares describe all residents, while the age and education measures use the adult denominators stated above. These are contextual measures, not measurements of the electorate itself.
+
+No missing demographic or economic values are filled. Complete-case restriction can change which counties are represented; the sample-decision table and detailed source notes appear at the end.
+
+## Outcome Distribution and County Trajectories
+
+```{r outcome-distribution, fig.height=3.0, fig.cap='Distribution of Democratic two-party vote share across equally weighted counties. County counts do not represent numbers of voters.'}
+ggplot(panel, aes(100 * share_dem)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#33658A", color = "white") +
+  facet_wrap(~ year, nrow = 2) +
+  labs(x = "Democratic two-party share (%)", y = "Number of counties")
+```
+
+Figure 1 shows that county vote shares shifted toward lower Democratic values after 2012. That overall shift sets up the main question of whether counties with lower and higher college attainment moved by different amounts.
+
+\clearpage
+
+```{r outcome-summary, results='asis'}
+summary_by_year <- panel %>% group_by(year) %>%
+  summarise(Counties = n(), Mean = 100 * mean(share_dem), SD = 100 * sd(share_dem),
+            Median = 100 * median(share_dem), .groups = "drop")
+summary_2012 <- filter(summary_by_year, year == 2012)
+summary_2024 <- filter(summary_by_year, year == 2024)
+report_table(rename(summary_by_year, Year = year), "Democratic two-party vote share across elections (%)", digits = 1)
+```
+
+Table 3 puts numbers on that shift. From 2012 to 2024, the average county's Democratic share fell from `r number(summary_2012$Mean, 1)`% to `r number(summary_2024$Mean, 1)`%, and the median fell from `r number(summary_2012$Median, 1)`% to `r number(summary_2024$Median, 1)`%. The standard deviation stayed near 15 to 16 percentage points, so the shift in the center of the distribution came with continued wide differences across the same counties.
+
+```{r observed-trajectories, fig.height=1.95, fig.cap='Observed trajectories for a sample of 150 counties. The dark line is the equally weighted mean across all counties.'}
+set.seed(35800)
+display_ids <- sample(unique(panel$county_fips), min(150, primary_counties))
+ggplot(filter(panel, county_fips %in% display_ids), aes(year_num, 100 * share_dem, group = county_fips)) +
+  geom_line(color = "#7B93A3", alpha = 0.22, linewidth = 0.35) +
+  stat_summary(data = panel, aes(group = 1), fun = mean, geom = "line", color = "#142D4E", linewidth = 1.1) +
+  scale_x_continuous(breaks = c(2012, 2016, 2020, 2024)) +
+  labs(x = "Election year", y = "Democratic share (%)")
+```
+
+The different starting points and trajectories motivate county random intercepts and time slopes when estimating the education divide.
+
+```{r education-trajectories, fig.height=2.35, fig.cap='Unadjusted mean trajectories by 2010 college-attainment quartile and 2003 USDA Rural-Urban Continuum Code. Metro uses codes 1-3 and nonmetro uses codes 4-9.'}
+baseline_groups <- panel %>% filter(year_num == 2012) %>%
+  transmute(county_fips, education_group = factor(ntile(college, 4), labels = c("Q1: lowest", "Q2", "Q3", "Q4: highest")))
+education_eda <- panel %>% left_join(baseline_groups, by = "county_fips") %>%
+  mutate(setting = ifelse(nonmetro == 1, "Nonmetro", "Metro")) %>%
+  group_by(year_num, setting, education_group) %>%
+  summarise(share = mean(share_dem), .groups = "drop")
+ggplot(education_eda, aes(year_num, 100 * share, color = education_group, group = education_group)) +
+  geom_line(linewidth = 0.85) + geom_point(size = 1.8) + facet_wrap(~ setting) +
+  scale_x_continuous(breaks = c(2012, 2016, 2020, 2024)) +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = "Election year", y = "Mean Dem. share (%)", color = "Baseline college attainment")
+```
+
+The highest and lowest education quartiles diverge in both metro and nonmetro counties, motivating the adjusted comparison in Figure 5. Codes 1, 2, and 3 correspond to metro-area populations of at least 1 million, 250,000 to under 1 million, and under 250,000, respectively ([2003 USDA codes](https://ers.usda.gov/data-products/rural-urban-continuum-codes#file-downloads)).
+
+\clearpage
+
+# Mixed-Effects Models
+
+The descriptive figures show that counties begin at different political levels and do not move together across elections. The mixed-effects analysis asks whether the education divide changes after accounting for other measured characteristics and this repeated geographic structure. I build six specifications in sequence:
+
+1. Election-year indicators alone, describing the common pattern across elections.
+2. County and state random intercepts, allowing different political baselines.
+3. Demographic and economic predictors, separating differences between counties from changes within a county.
+4. County-specific random time slopes, allowing residual trajectories to differ.
+5. State-election departures, allowing counties in a state to share an additional shift in one election.
+6. Education-by-election interactions, testing whether the education association changes across elections.
+
+## Within-County and Between-County Comparisons
+
+Before forming county comparisons, I express demographic shares in units of 10 percentage points: 20% is recorded as 2 and 30% as 3. Unemployment remains in percentage points, while real income is expressed on a $\log_2$ scale, where a one-unit difference is a doubling. These reporting units make the coefficients easier to read; changing units does not change the fitted relationship.
+
+Let $X_{ct,j}$ denote predictor $j$ in these stated units, and let $\bar X_{c,j}$ be its four-election county mean. The centered between-county and within-county terms are
+
+$$
+B_{c,j}=\bar X_{c,j}-\bar X_{\cdot,j},
+\qquad W_{ct,j}=X_{ct,j}-\bar X_{c,j},
+$$
+
+where $\bar X_{\cdot,j}$ is the mean of county averages in the primary sample. The between term compares counties with different average characteristics; the within term compares a county with itself above or below its own average. For example, a 10-percentage-point college-attainment difference is one unit in either comparison. Centering fixes the reference profile without changing differences between counties.
+
+For example, the model estimates separately the association with counties' average college attainment and the association with changes in their own college attainment. The demographic measurements are five-year estimates, and adjacent windows overlap by one year.
+
+## Model Structure
+
+The six specifications listed above are labeled M0 through M5, respectively, in the comparison table. M5 is the final specification, adding the education-by-election interactions, and is the primary model for interpretation.
+
+Let $z_{cst}=\log\{(D_{cst}+0.5)/(R_{cst}+0.5)\}$ be transformed Democratic share for county $c$ in state $s$ at election $t$. Define the predictor vectors explicitly as
+
+$$
+\boldsymbol B_c=(B_{c,1},\ldots,B_{c,8})^{\mathsf T},
+\qquad
+\boldsymbol W_{ct}=(W_{ct,1},\ldots,W_{ct,8})^{\mathsf T}.
+$$
+
+Their components, in order, are college attainment, non-Hispanic Black share, Hispanic share, non-Hispanic Asian share, other non-Hispanic share, older-adult share, log real income, and unemployment. Each component of $\boldsymbol B_c$ is a centered county-average characteristic; each component of $\boldsymbol W_{ct}$ is that election's deviation from the county's own average. Thus, the first vector is constant across a county's four observations, while the second can change at each election. Write $E_c=B_{c,\mathrm{college}}$ for the education component. The primary model is
+
+$$
+\begin{aligned}
+z_{cst}={}&\beta_0+\lambda_t
++\boldsymbol\beta_B^{\mathsf T}\boldsymbol B_c
++\boldsymbol\beta_W^{\mathsf T}\boldsymbol W_{ct}
++\delta\,\mathrm{Nonmetro}_c\\
+&+\sum_{k\in\{2016,2020,2024\}}\gamma_k I(t=k)E_c\\
+&+u_s+v_c+b_c\tau_t+w_{st}+\epsilon_{cst}.
+\end{aligned}
+$$
+
+The sum explicitly covers 2016, 2020, and 2024, with $I(t=k)$ equal to one only for the corresponding election. The 2012 election is the reference, with $\lambda_{2012}=0$, and $\tau_t=(t-2012)/4$ counts election cycles. The coefficient $\beta_{B,\mathrm{college}}$ is the education association in 2012; $\gamma_k$ is the additional association in election $k$. Thus, a positive $\gamma_{2024}$ means that the adjusted gap between more- and less-educated counties is larger in 2024 than in 2012.
+
+Here, $u_s$ is a persistent state effect, $v_c$ a county intercept, $b_c$ a county time slope, and $w_{st}$ a state-election departure. Election indicators $\lambda_t$ absorb shared national differences. County slopes capture remaining differences in trajectories after allowing the education association to change by election.
+
+The primary model assumes
+
+$$
+\begin{gathered}
+u_s\sim\mathcal N(0,\sigma_u^2),\quad
+v_c\sim\mathcal N(0,\sigma_v^2),\quad
+b_c\sim\mathcal N(0,\sigma_b^2),\quad
+w_{st}\sim\mathcal N(0,\sigma_w^2),\\
+\operatorname{Cov}(v_c,b_c)=0,\qquad
+\epsilon_{cst}\mid\{u,v,b,w\}
+\;\overset{\mathrm{ind}}{\sim}\; \mathcal N(0,\sigma_\epsilon^2).
+\end{gathered}
+$$
+
+The random terms are mutually independent across components and group levels. Observations that share the same county or state terms can still be correlated.
+
+The model sequence first adds geographic clustering, measured characteristics, county trends, and state-election departures, then adds the education interaction. All models are fitted by maximum likelihood on the same observations. This makes their likelihood-based comparisons consistent when fixed-effect terms differ.
+
+\clearpage
+
+## Primary Model Comparison
+
+```{r model-comparison, results='asis'}
+report_table(model_comparison %>% select(-N, -Singular) %>% rename("Log-likelihood" = LogLik),
+             "Model comparisons on the same primary sample", digits = 1)
+```
+
+Higher log-likelihood indicates better fit to these observations. AIC and BIC also account for model complexity; both are lowest for M5. The fit improves when county trends and state-election departures are added, and again when the education association is allowed to change by election.
+
+The comparison below shows the estimated year shifts and residual standard deviation (SD) shared by all six models. The remaining rows show the SDs of the random effects as they enter the sequence; a dash indicates an omitted term. All values are on the logit scale, with the slope SD measured per election cycle.
+
+```{r primary-parameter-comparison, results='asis'}
+parameter_display <- parameter_comparison %>%
+  mutate(across(-Parameter, ~ ifelse(is.na(.x), "--", number(.x, 3))))
+report_table(parameter_display, caption = NULL)
+```
+
+The residual SD drops from `r number(sigma(models$M0), 3)` to `r number(sigma(models$M1), 3)` when state and county baselines enter. Adding measured characteristics in M2 roughly halves the county intercept SD, suggesting those characteristics capture some persistent differences between counties. County trends and state-election departures further reduce the remaining error. The year estimates also shift: from M2 onward they adjust for measured characteristics, and in M5 they refer to counties at average college attainment.
+
+\clearpage
+
+# Fixed Effects and Estimated Voting Patterns
+
+Figure 4 and Table 5 use M5 to ask whether differences in Democratic vote share are associated with persistent differences between counties, changes within counties, or both. Each estimate adjusts for the other measured characteristics and the geographic and electoral effects in the model.
+
+## Between-County and Within-County Associations
+
+```{r fixed-effect-comparison, fig.height=3.4, fig.cap='M5 coefficients and approximate 95% model-based intervals on the transformed vote-share scale. Demographic units are 10 percentage points, income is a doubling, and unemployment is one percentage point.'}
+effect_labels <- c(college = "College attainment", black = "Non-Hispanic Black share",
+                   hispanic = "Hispanic share", asian = "Non-Hispanic Asian share",
+                   other = "Other non-Hispanic share", senior = "Adults age 65+",
+                   income = "Real median household income", unemployment = "Unemployment")
+comparison <- fixed %>% filter(Term %in% between_within_terms) %>%
+  mutate(variable = sub("_[BW]$", "", Term),
+         Comparison = ifelse(grepl("_B$", Term), "Between counties", "Within county"),
+         Variable = factor(unname(effect_labels[variable]), levels = rev(unname(effect_labels))))
+ggplot(comparison, aes(Estimate, Variable, color = Comparison)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(xmin = Lower, xmax = Upper), orientation = "y", width = 0.15,
+                position = position_dodge(width = 0.45)) +
+  geom_point(position = position_dodge(width = 0.45), size = 2) +
+  scale_color_manual(values = c("Between counties" = "#245780", "Within county" = "#BF6536")) +
+  labs(x = "Coefficient on the logit-share scale", y = NULL, color = NULL)
+```
+
+```{r main-coefficient-table, results='asis'}
+display_fixed <- comparison %>%
+  transmute(Variable, Comparison, Estimate, Lower, Upper)
+report_table(display_fixed, "Selected M5 associations and approximate 95% intervals", digits = 3)
+```
+
+Figure 4 shows that the education association is larger between counties than within them. In 2012, a 10-point difference in average college attainment between otherwise similar counties corresponds to `r number(fixef(working_fit)["college_B"], 3)` higher Democratic log odds. The within-county coefficient for the same difference relative to a county's own average is `r number(fixef(working_fit)["college_W"], 3)` and is held constant across elections. The larger between-county association motivates the next question about how the divide between more- and less-educated places changed.
+
+The Black and Hispanic population shares also have larger positive associations between counties than within them. For example, replacing 10 percentage points of non-Hispanic White share with non-Hispanic Black share gives an adjusted logit contrast of `r number(fixef(working_fit)["black_B"], 3)` between counties and `r number(fixef(working_fit)["black_W"], 3)` within a county, holding other measured characteristics constant. Economic conditions add context. Higher real household income is associated with lower Democratic share, while higher unemployment is associated with higher Democratic share in this model. The between-county age interval spans zero.
+
+M5 estimates one between-county association for each racial-composition measure across all four elections. The secondary analysis asks whether the Black and Hispanic associations changed over time and whether allowing those changes alters the estimated widening of the education divide.
+
+## Did the Educational Gradient Change?
+
+Let $e$ be county-average college attainment as a proportion, $\bar C$ its sample mean, and $n$ the nonmetro indicator. Set the remaining centered covariates, within-county deviations, and random effects to zero. The fixed-profile prediction is
+
+$$
+\begin{aligned}
+\widehat\eta_t(e,n)
+&=\widehat\beta_0+\widehat\lambda_t
++(\widehat\beta_{B,\mathrm{college}}+\widehat\gamma_t)
+\frac{e-\bar C}{0.10}+\widehat\delta n,\\
+\widehat p_t(e,n)&=\frac{\exp\{\widehat\eta_t(e,n)\}}
+{1+\exp\{\widehat\eta_t(e,n)\}},
+\end{aligned}
+$$
+
+Here $\widehat\lambda_{2012}=\widehat\gamma_{2012}=0$. Each curve plots $100\widehat p_t(e,n)$, the back-transformed fitted conditional mean of $z$. Moving horizontally compares counties with different education levels at the same values of the other predictors. The coefficient $\widehat\beta_{B,\mathrm{college}}+\widehat\gamma_t$ governs the steepness of that comparison on the logit scale.
+
+For each profile, the standard error of $\widehat\eta$ is computed as $\{\boldsymbol x^{\mathsf T}\widehat V\boldsymbol x\}^{1/2}$, where $\boldsymbol x$ is its fixed-effect design vector and $\widehat V$ is the estimated fixed-effect covariance matrix. The shaded bands transform $\widehat\eta\pm1.96\,\mathrm{SE}(\widehat\eta)$ back to the share scale. They describe uncertainty in the back-transformed fixed-profile prediction, excluding the extra variation among actual counties and future elections.
+
+```{r education-profile-grid, include=FALSE}
+education_grid <- bind_rows(lapply(seq_len(nrow(college_ranges)), function(i) {
+  support <- college_ranges[i, ]
+  grid <- fixed_profile(c(2012, 2016, 2020, 2024),
+                        seq(support$Minimum, support$Maximum, length.out = 141),
+                        as.integer(support$setting == "Nonmetro"))
+  fixed_prediction(working_fit, mutate(grid, setting = support$setting))
+}))
+```
+
+```{r adjusted-education-gradients, fig.height=3.9, fig.cap='M5 adjusted education profiles and approximate 95% intervals. Each curve stops at the observed limits for its setting. Tick marks show observed county means. Other covariates are centered and random effects are zero.'}
+ggplot(education_grid, aes(100 * college, 100 * estimate, color = year, fill = year)) +
+  geom_ribbon(aes(ymin = 100 * lower, ymax = 100 * upper), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.85) + facet_wrap(~ setting) +
+  geom_rug(data = college_support, aes(x = 100 * college),
+           inherit.aes = FALSE, sides = "b", alpha = 0.20, linewidth = 0.25,
+           length = grid::unit(0.035, "npc")) +
+  scale_x_continuous(breaks = seq(10, 70, by = 10), expand = expansion(mult = 0)) +
+  scale_color_brewer(palette = "Dark2") + scale_fill_brewer(palette = "Dark2") +
+  labs(x = "County-average college attainment (%)", y = "Adjusted Democratic share (%)", color = "Election", fill = "Election")
+```
+
+Figure 5 uses a common education slope on the logit scale for metro and nonmetro counties in each election. The panels differ in their intercepts and observed ranges. The curves end at `r percent(college_ranges$Maximum[college_ranges$setting == "Metro"])`% for metro and `r percent(college_ranges$Maximum[college_ranges$setting == "Nonmetro"])`% for nonmetro counties. Only `r sum(college_ranges$AtLeast60)` counties reach 60%.
+
+In both settings, the 2024 curve falls below the 2012 curve at low attainment and rises above it at higher attainment. For a metro profile at 20% attainment, fitted Democratic share falls from `r illustrative_share(2012, 0.20)`% to `r illustrative_share(2024, 0.20)`%. At 45% attainment, it rises from `r illustrative_share(2012, 0.45)`% to `r illustrative_share(2024, 0.45)`%. Those opposite movements show how the gap widens between otherwise comparable county profiles after adjustment for racial composition, age, economic conditions, and shared election shifts.
+
+```{r education-interaction-table, results='asis'}
+slope_terms <- c("college_B", paste0("year", study_years[-1], ":college_B"))
+slope_coefficients <- fixef(working_fit)[slope_terms]
+slope_covariance <- as.matrix(vcov(working_fit))[slope_terms, slope_terms]
+slope_contrasts <- diag(length(study_years))
+slope_contrasts[, 1] <- 1
+total_slopes <- drop(slope_contrasts %*% slope_coefficients)
+total_se <- sqrt(rowSums((slope_contrasts %*% slope_covariance) * slope_contrasts))
+change_se <- sqrt(diag(slope_covariance))[-1]
+format_interval <- function(estimate, se) {
+  paste(number(estimate - 1.96 * se, 3), "to", number(estimate + 1.96 * se, 3))
+}
+education_display <- data.frame(
+  Election = study_years,
+  "Total slope" = number(total_slopes, 3),
+  "95% CI for slope" = format_interval(total_slopes, total_se),
+  "Change from 2012" = c("Reference", number(slope_coefficients[-1], 3)),
+  "95% CI for change" = c("--", format_interval(slope_coefficients[-1], change_se)),
+  check.names = FALSE
+)
+report_table(education_display, "M5 between-county education slopes per 10 percentage points of attainment (logit units)")
+```
+
+Table 6 separates changes in the education slope from the overall shift in Democratic vote share. All three approximate intervals for changes from 2012 lie above zero. The largest estimated increase occurs by 2016, and by 2024 the slope is roughly twice its 2012 value.
+
+\clearpage
+
+## Secondary Analysis: Changing Racial-Composition Associations
+
+M6 extends M5 to ask whether the between-county Black and Hispanic composition associations changed by election and whether that flexibility changes the estimated education divide. Define $K_c=B_{c,\mathrm{Black}}$ and $H_c=B_{c,\mathrm{Hispanic}}$. The expanded model is
+
+$$
+\begin{aligned}
+z_{cst}={}&\beta_0+\lambda_t
++\boldsymbol\beta_B^{\mathsf T}\boldsymbol B_c
++\boldsymbol\beta_W^{\mathsf T}\boldsymbol W_{ct}
++\delta\,\mathrm{Nonmetro}_c\\
+&+\sum_{k\in\{2016,2020,2024\}} I(t=k)
+\{\gamma_k E_c+\kappa_k K_c+\xi_k H_c\}\\
+&+u_s+v_c+b_c\tau_t+w_{st}+\epsilon_{cst}.
+\end{aligned}
+$$
+
+M6 re-estimates the variance components under M5's Gaussian assumptions, with independent random terms, zero covariance between county intercepts and slopes, and conditionally independent errors. The new fixed slopes are
+
+$$
+\beta_{B,\mathrm{Black}}(t)=\beta_{B,\mathrm{Black}}+\kappa_t,\qquad
+\beta_{B,\mathrm{Hispanic}}(t)=\beta_{B,\mathrm{Hispanic}}+\xi_t,\qquad
+\kappa_{2012}=\xi_{2012}=0.
+$$
+
+Each of these slopes is shared across counties in a given election. The within-county slopes and the slopes for other measured characteristics besides college attainment remain constant across elections.
+
+```{r fit-secondary-model, include=FALSE}
+secondary_formula <- as.formula(paste("vote_logit ~", fixed_rhs,
+  "+ year:(college_B + black_B + hispanic_B) +", state_shock))
+models$M6 <- fit_model(secondary_formula, panel, "M6")
+secondary_ll <- logLik(models$M6)
+secondary_comparison <- bind_rows(
+  filter(model_comparison, Model == "M5"),
+  data.frame(Model = "M6", Specification = "Education and race x election", N = nobs(models$M6),
+             Parameters = attr(secondary_ll, "df"), LogLik = as.numeric(secondary_ll),
+             AIC = AIC(models$M6), BIC = BIC(models$M6),
+             Singular = isSingular(models$M6)))
+write.csv(bind_rows(model_comparison, filter(secondary_comparison, Model == "M6")),
+          file.path(project_root, "output/audit/model_comparison.csv"), row.names = FALSE)
+secondary_diagnostic <- data.frame(Model = "M6", Singular = isSingular(models$M6),
+  Optimizer = paste(models$M6@optinfo$conv$opt, collapse = "; "),
+  Messages = paste(unlist(models$M6@optinfo$conv$lme4$messages), collapse = "; "))
+write.csv(bind_rows(diagnostics, secondary_diagnostic),
+          file.path(project_root, "output/audit/model_diagnostics.csv"), row.names = FALSE)
+```
+
+```{r secondary-model-comparison, results='asis'}
+report_table(secondary_comparison %>% select(-N, -Singular) %>% rename("Log-likelihood" = LogLik),
+             "Primary and secondary models on the same county-election sample", digits = 1)
+```
+
+The six added interactions increase log-likelihood and lower both AIC and BIC. Allowing the Black and Hispanic composition associations to change improves fit even after accounting for the extra parameters.
+
+```{r save-secondary-coefficients, include=FALSE}
+secondary <- data.frame(Term = names(fixef(models$M6)), Estimate = unname(fixef(models$M6)),
+                         SE = sqrt(diag(as.matrix(vcov(models$M6)))), row.names = NULL)
+secondary$Lower <- secondary$Estimate - 1.96 * secondary$SE
+secondary$Upper <- secondary$Estimate + 1.96 * secondary$SE
+write.csv(secondary, file.path(project_root, "output/audit/M6_secondary_coefficients.csv"), row.names = FALSE)
+m6_beta <- fixef(models$M6)
+m6_vcov <- as.matrix(vcov(models$M6))
+secondary_gradients <- bind_rows(lapply(c("college_B", "black_B", "hispanic_B"), function(variable) {
+  bind_rows(lapply(c(2012, 2016, 2020, 2024), function(yr) {
+    contrast <- setNames(rep(0, length(m6_beta)), names(m6_beta))
+    contrast[variable] <- 1
+    if (yr != 2012) contrast[paste0("year", yr, ":", variable)] <- 1
+    estimate <- sum(contrast * m6_beta)
+    se <- sqrt(as.numeric(t(contrast) %*% m6_vcov %*% contrast))
+    data.frame(Variable = c(college_B = "College attainment", black_B = "Black population share",
+                            hispanic_B = "Hispanic population share")[[variable]], Year = yr,
+               Estimate = estimate, Lower = estimate - 1.96 * se, Upper = estimate + 1.96 * se)
+  }))
+}))
+write.csv(secondary_gradients, file.path(project_root, "output/audit/M6_gradients_by_year.csv"), row.names = FALSE)
+gradient_change <- function(variable, from, to) {
+  contrast <- setNames(rep(0, length(m6_beta)), names(m6_beta))
+  if (to != 2012) contrast[paste0("year", to, ":", variable)] <- 1
+  if (from != 2012) contrast[paste0("year", from, ":", variable)] <- -1
+  estimate <- sum(contrast * m6_beta)
+  se <- sqrt(as.numeric(t(contrast) %*% m6_vcov %*% contrast))
+  data.frame(Variable = variable, From = from, To = to, Estimate = estimate,
+             Lower = estimate - 1.96 * se, Upper = estimate + 1.96 * se)
+}
+secondary_changes <- bind_rows(gradient_change("college_B", 2012, 2024),
+                              gradient_change("black_B", 2016, 2024),
+                              gradient_change("hispanic_B", 2016, 2024))
+write.csv(secondary_changes, file.path(project_root, "output/audit/M6_gradient_changes.csv"), row.names = FALSE)
+hispanic_change <- filter(secondary_changes, Variable == "hispanic_B")
+black_change <- filter(secondary_changes, Variable == "black_B")
+secondary_variance <- as.data.frame(VarCorr(models$M6))
+secondary_parameters <- data.frame(
+  Parameter = c("College slope in 2012", "College slope change, 2012 to 2024",
+                "Black share slope change, 2016 to 2024", "Hispanic share slope change, 2016 to 2024",
+                "County trend SD per election cycle", "Residual SD"),
+  M5 = c(unname(fixef(working_fit)[c("college_B", "year2024:college_B")]), 0, 0,
+         filter(variance_components, var1 == "cycle")$sdcor, sigma(working_fit)),
+  M6 = c(unname(m6_beta[c("college_B", "year2024:college_B")]), black_change$Estimate, hispanic_change$Estimate,
+         filter(secondary_variance, var1 == "cycle")$sdcor, sigma(models$M6))
+)
+write.csv(secondary_parameters, file.path(project_root, "output/audit/secondary_parameter_comparison.csv"),
+          row.names = FALSE)
+```
+
+Selected estimates below are in logit units. The demographic slopes are per 10 percentage points, and M5 fixes the two racial-composition slope changes at zero.
+
+```{r secondary-parameter-comparison, results='asis'}
+report_table(secondary_parameters, caption = NULL, digits = 3)
+```
+
+The baseline education slope and its increase through 2024 are nearly the same in both models. The lower residual SD in M6 shows that the additional interactions capture some variation left in the M5 residuals, while the spread of county time slopes changes little.
+
+```{r secondary-demographic-gradients, fig.height=3.8, fig.cap='M6 between-county demographic gradients per 10 percentage points, with approximate model-based 95% intervals. Racial-composition contrasts replace non-Hispanic White share while holding the other included shares constant; they do not describe individual voting behavior.'}
+ggplot(secondary_gradients, aes(Year, Estimate)) +
+  geom_hline(yintercept = 0, color = "grey65", linetype = "dashed") +
+  geom_errorbar(aes(ymin = Lower, ymax = Upper), width = 0.4, color = "#245780") +
+  geom_line(color = "#245780", linewidth = 0.7) + geom_point(color = "#245780", size = 1.7) +
+  facet_wrap(~ Variable, scales = "free_y", nrow = 1) +
+  scale_x_continuous(breaks = c(2012, 2016, 2020, 2024)) +
+  labs(x = "Election", y = "Gradient on logit-share scale")
+```
+
+Figure 6 shows that the education slope still steepens when the Black and Hispanic composition slopes can vary. The largest estimated increase is between 2012 and 2016. Each interval uses the joint covariance of the 2012 slope and the corresponding election interaction.
+
+The Hispanic-composition gradient in M6 is `r number(secondary_gradients$Estimate[secondary_gradients$Variable == "Hispanic population share" & secondary_gradients$Year == 2016], 3)` in 2016 and `r number(secondary_gradients$Estimate[secondary_gradients$Variable == "Hispanic population share" & secondary_gradients$Year == 2024], 3)` in 2024. For counties differing by 10 percentage points in their average Hispanic share, the adjusted positive Democratic association is therefore weaker in 2024. The direct 2024-minus-2016 contrast is `r number(hispanic_change$Estimate, 3)` (approximate 95% interval `r number(hispanic_change$Lower, 3)` to `r number(hispanic_change$Upper, 3)`), calculated using the covariance between election coefficients. `r if (hispanic_change$Upper < 0) "The interval excludes zero under the fitted model, supporting a decrease in this contextual gradient." else "The interval includes zero, so the estimated decrease is not clearly distinguished from no change under this comparison."` The gradient remains positive: the result describes a reduced county-level difference, not a reversal to a Republican association.
+
+The Black-composition association also remains positive throughout. Its 2024-minus-2016 change is `r number(black_change$Estimate, 3)` (approximate 95% interval `r number(black_change$Lower, 3)` to `r number(black_change$Upper, 3)`). `r if (black_change$Upper < 0) "This supports a smaller positive gradient in 2024 than in 2016 under the fitted model." else "This interval does not clearly distinguish the estimated decline from no change."` These racial-composition contrasts replace non-Hispanic White share while holding the other included shares constant. They cannot establish that individual Black or Hispanic voters switched parties; migration, turnout, racial classification, and voting changes among other residents can generate aggregate patterns of this kind.
+
+\clearpage
+
+# Random Effects and the Broader Electoral Environment
+
+Here, the electoral environment means the fitted time and place adjustments remaining after the measured county predictors. Table 8 summarizes how the time-related components change relative to 2012; Figure 7 separately describes persistent differences between states. The variance-component table in the appendix measures how widely random effects differ across groups, rather than the environment in any particular election.
+
+Using M5, average the combined time-related adjustment over the same counties in each election:
+
+$$
+\widehat A_t=\widehat\lambda_t+
+\frac{1}{C}\sum_{c=1}^{C}
+\{\widehat b_c\tau_t+\widehat w_{s(c),t}-\widehat w_{s(c),2012}\}.
+$$
+
+Here, $C$ is the number of counties and $s(c)$ identifies a county's state. The expression adds the national election shift, the average county trend, and the average change in state-election departures. It equals zero in 2012 by construction. Persistent state and county intercepts cancel when comparing the same county with that baseline. This summary isolates the time-related terms; it excludes changes in measured covariates and the education interaction. Counties receive equal weight, so it is not a national popular-vote change or a causal measure of political conditions.
+
+```{r electoral-environment-summary, include=FALSE}
+environment_re <- ranef(working_fit)
+environment_counties <- panel %>% filter(year_num == 2012) %>% select(county_fips, state)
+county_trends <- environment_re$county_fips[as.character(environment_counties$county_fips), "cycle"]
+state_election_offsets <- setNames(environment_re$state_year[[1]], rownames(environment_re$state_year))
+environment_by_year <- bind_rows(lapply(study_years, function(yr) {
+  national <- if (yr == 2012) 0 else unname(fixef(working_fit)[paste0("year", yr)])
+  state_change <- state_election_offsets[paste0(environment_counties$state, "_", yr)] -
+    state_election_offsets[paste0(environment_counties$state, "_2012")]
+  trend_change <- county_trends * (yr - 2012) / 4
+  stopifnot(!anyNA(state_change), !anyNA(trend_change))
+  data.frame(Election = yr, National = national, StateElection = mean(state_change),
+             CountyTrend = mean(trend_change), Combined = national + mean(state_change + trend_change))
+}))
+stopifnot(abs(environment_by_year$Combined[environment_by_year$Election == 2012]) < 1e-10)
+# Independently reconstruct the summary through full conditional predictions.
+# Freeze measured predictors and set the education interaction to its zero reference.
+environment_reference <- panel %>% filter(year_num == 2012)
+environment_reference[grep("_W$", names(environment_reference))] <- 0
+environment_reference$college_B <- 0
+environment_baseline_eta <- predict(working_fit, newdata = environment_reference)
+environment_prediction_change <- vapply(study_years, function(yr) {
+  new_reference <- environment_reference
+  new_reference$year <- factor(yr, levels = levels(panel$year))
+  new_reference$cycle <- (yr - 2012) / 4
+  new_reference$state_year <- factor(paste0(new_reference$state, "_", yr),
+                                      levels = levels(panel$state_year))
+  mean(predict(working_fit, newdata = new_reference) - environment_baseline_eta)
+}, numeric(1))
+stopifnot(max(abs(environment_prediction_change - environment_by_year$Combined)) < 1e-8)
+environment_by_year$PredictionCheck <- environment_prediction_change
+write.csv(environment_by_year, file.path(project_root, "output/audit/M5_environment_by_year.csv"), row.names = FALSE)
+environment_2024 <- filter(environment_by_year, Election == 2024)
+```
+
+```{r electoral-environment-table, results='asis'}
+environment_display <- environment_by_year %>% transmute(Election,
+  `National shift` = National, `Mean state-election shift` = StateElection, `Combined shift` = Combined)
+report_table(environment_display, "M5 time-related model adjustments relative to 2012 (logit-share units)", digits = 3)
+```
+
+Negative combined values indicate a residual Republican shift relative to 2012 after the stated adjustments; positive values indicate a Democratic shift. The mean county trend is approximately zero in this balanced fitted panel, but is retained in the combined calculation. For scale, applying the 2024 combined adjustment of `r number(environment_2024$Combined, 3)` to a hypothetical 50% starting profile gives about `r number(100 * plogis(environment_2024$Combined), 1)`% Democratic share. This illustrates the scale, not an observed vote share; percentage-point changes depend on the starting profile. These are conditional point estimates, without a joint confidence interval for the combined fixed and random components.
+
+The education result has already been estimated with these components in place. Figure 3 shows raw education-group trajectories; Figure 5 provides the adjusted education-profile comparison from M5, and Figure 6 retains the same environmental structure while also allowing racial-composition gradients to change. Setting random effects to zero when drawing Figure 5 does not refit a model without them: it isolates the common education relationship estimated by the full mixed model. Thus, the widening profile gap is present after accounting for the modeled national and geographic shifts. Figure 8 shows how the complete fitted specification, including the estimated county, state, and state-election effects, follows individual county trajectories.
+
+```{r state-empirical-bayes, fig.height=6.7, fig.cap='Partially pooled state intercepts with pointwise conditional 95% intervals, holding estimated fixed effects and variance parameters constant. These are adjusted residual differences, not causal state effects or certain rankings.'}
+state_re <- ranef(working_fit, condVar = TRUE)$state
+state_intervals <- data.frame(State = rownames(state_re), Estimate = state_re[[1]],
+                              SE = sqrt(as.numeric(attr(state_re, "postVar"))))
+state_intervals <- transform(state_intervals, Lower = Estimate - 1.96 * SE, Upper = Estimate + 1.96 * SE)
+write.csv(state_intervals, file.path(project_root, "output/audit/M5_state_intercepts.csv"), row.names = FALSE)
+state_intervals$State <- reorder(state_intervals$State, state_intervals$Estimate)
+ggplot(state_intervals, aes(Estimate, State)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(xmin = Lower, xmax = Upper), orientation = "y", width = 0.2, color = "#54758D") +
+  geom_point(size = 1.5, color = "#173D5A") + labs(x = "State random intercept", y = NULL)
+```
+
+Figure 7 shows how much state baselines vary after adjusting for measured county characteristics and election effects. Vermont has a positive adjustment, Texas a negative one, and California is near zero. M5 accounts for these persistent state differences when estimating how the education divide changed.
+
+Partial pooling draws less precisely estimated state adjustments toward zero. The pointwise intervals describe uncertainty in the persistent state effect $u_s$ conditional on estimated fixed effects and variance parameters. The separate state-election term $w_{st}$ accounts for deviations in particular elections.
+
+```{r selected-county-trajectories, fig.height=5.95, fig.cap='Observed and conditionally fitted Democratic shares for the six counties with the largest baseline populations. The model was fitted to the displayed counties and elections.'}
+fitted_panel <- panel %>% mutate(fitted_share = plogis(fitted(working_fit)), residual = residuals(working_fit))
+large_ids <- panel %>% filter(year_num == 2012) %>% arrange(desc(population), county_fips) %>%
+  slice_head(n = 6) %>% pull(county_fips)
+display_counties <- fitted_panel %>% filter(county_fips %in% large_ids) %>%
+  select(county_label, year_num, Observed = share_dem, Fitted = fitted_share) %>%
+  pivot_longer(c(Observed, Fitted), names_to = "Series", values_to = "Share")
+ggplot(display_counties, aes(year_num, 100 * Share, color = Series, linetype = Series)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.7) + facet_wrap(~ county_label, scales = "free_y", ncol = 2) +
+  scale_x_continuous(breaks = c(2012, 2016, 2020, 2024)) +
+  scale_color_manual(values = c(Observed = "#BF6536", Fitted = "#245780")) +
+  labs(x = "Election year", y = "Democratic share (%)")
+```
+
+Figure 8 checks the model that produced the education result by combining its common education relationship with county and state adjustments. It tracks Maricopa and San Diego closely and captures Orange County's gain through 2020 and decline in 2024. The missed 2016 rise in Cook County shows how a broad pattern can coexist with local movements that the model smooths over. Each panel has its own vertical scale.
+
+\clearpage
+
+# Diagnostics and Model Limitations
+
+```{r residual-diagnostics, fig.height=3.0, fig.width=5.5, out.width='70%', fig.cap='Normal Q-Q plot of M5 conditional residuals. Departures in both tails indicate more extreme errors than the assumed normal distribution anticipates.'}
+par(mar = c(4, 4, 1, 1))
+qqnorm(residuals(working_fit), pch = 16, cex = 0.3,
+       col = grDevices::adjustcolor("#245780", alpha.f = 0.25), main = "", ylab = "Residual quantiles")
+qqline(residuals(working_fit), col = "#BF6536")
+```
+
+```{r residual-audit, include=FALSE}
+residual_pairs <- fitted_panel %>% arrange(county_fips, year_num) %>% group_by(county_fips) %>%
+  mutate(previous = lag(residual)) %>% ungroup() %>% filter(is.finite(previous))
+lag_correlation <- cor(residual_pairs$residual, residual_pairs$previous)
+write.csv(fitted_panel[c("county_fips", "state_po", "year_num", "share_dem", "fitted_share", "residual")],
+          file.path(project_root, "output/audit/conditional_residuals.csv"), row.names = FALSE)
+fixed_x <- getME(working_fit, "X")
+standardized_x <- scale(fixed_x[, colnames(fixed_x) != "(Intercept)", drop = FALSE])
+condition_number <- kappa(standardized_x, exact = TRUE)
+```
+
+Figure 9 shows that some county-election outcomes are more extreme than the Gaussian model anticipates. Heavy tails and possible residual dependence can affect confidence interval coverage. The estimated widening of the education divide is similar across M5 and M6, with approximate model-based intervals for its size.
+
+# Discussion
+
+County presidential voting became more sharply divided by education between 2012 and 2024. This pattern persists after adjustment for racial composition, economic conditions, and geographic and electoral differences. The education estimate also remains similar when racial-composition associations are allowed to change across elections. Larger between-county than within-county associations underscore the importance of distinguishing persistent differences between places from changes within a place.
+
+The racial-composition results depend on the comparison year. Both slopes declined from 2016 to 2024, but the Black composition slope ended above its 2012 estimate and the Hispanic composition slope ended below its 2012 estimate. The education divide widened over the same period even when both composition slopes were allowed to change. Together, these results describe distinct county-level patterns during the Trump era. With only one pre-2016 election, the analysis has limited evidence about when the realignment began or what caused it.
+
+These conclusions remain descriptive. Four elections, uncertain demographic measurements, heavy-tailed residuals, and possible remaining dependence limit causal interpretation and confidence-interval calibration. Future work could examine 2026 congressional elections separately and extend the presidential panel through 2028, when comparable returns and demographic measures are available. An election with a different Republican presidential nominee would help assess whether the educational divide persists beyond Trump's own candidacy.
+
+\clearpage
+
+# Sources & Reproducibility
+
+- MIT Election Data and Science Lab. [County Presidential Election Returns 2000-2024](https://doi.org/10.7910/DVN/VOQCHQ).
+- U.S. Census Bureau. [ACS Summary Files](https://www.census.gov/programs-surveys/acs/data/summary-file.html), releases 2010, 2014, 2018, and 2022; tables B01001, B03002, B15002, and B19013.
+- USDA Economic Research Service. [County-level data](https://ers.usda.gov/data-products/county-level-data-sets/county-level-data-sets-download-data), unemployment based on BLS LAUS, and [Rural-Urban Continuum Codes](https://ers.usda.gov/data-products/rural-urban-continuum-codes), 2003 baseline.
+- World Bank. [Consumer price index, United States](https://data.worldbank.org/indicator/FP.CPI.TOTL?locations=US), retrieved annual index for conversion to common income units.
+- Hedeker, D., and Gibbons, R. D. (2006). *Longitudinal Data Analysis*. Wiley. Continuous mixed models, multilevel structures, and longitudinal missingness.
+- Bates, D., Maechler, M., Bolker, B., and Walker, S. (2015). [Fitting Linear Mixed-Effects Models Using lme4](https://doi.org/10.18637/jss.v067.i01). *Journal of Statistical Software*, 67(1).
+- lme4 authors. [Inference for fitted mixed models](https://lme4.github.io/lme4/reference/pvalues.html), discussion of confidence intervals and finite-sample inference.
+- Federal Election Commission. [Election results and voting information](https://www.fec.gov/introduction-campaign-finance/election-results-and-voting-information/) and [2026 congressional election calendar](https://www.fec.gov/resources/cms-content/documents/2026pdates.pdf), used for election context and the proposed extension, not as additional observations in the fitted panel.
+
+All report plots, model formulas, tables, and interpretation are in this R Markdown file. Downloading and cleaning are separate reproducible steps. Cached fits are reused only when their data, formulas, software version, and fitting implementation signatures match. OpenAI Codex assisted with source collection, code, and drafting; numerical results are generated by the executed R analysis.
+
+\clearpage
+
+# Appendix: Data and Source Notes for Review
+
+These notes collect retrieval qualifications, supplementary sources, and reconciliation decisions for individual review. They document how the current estimates were obtained; moving them here does not change the observed data or model fits.
+
+1. **MEDSL retrieval route.** The canonical Harvard download requires a guestbook response. The analysis therefore retrieves the MEDSL file from a [pinned public repository snapshot](https://github.com/kinjuriu/us-elections-dashboard/blob/c670989449c1941e268eacd72d2e39df02efe978/data/raw/medsl/countypres_2000-2024.csv), rather than claiming a direct Harvard download. The exact commit, canonical metadata, codebook, retrieval URL, and file hashes are retained in the local source inventory.
+
+2. **ACS retrieval and file formats.** The Census API requires a key, so the inputs were obtained from official public summary-file downloads. The 2010, 2014, and 2018 releases use sequence files, while 2022 uses table-based files. Exact estimates and margins of error are retained. The 2022 cache preserves exact county rows, with separate hashes for the full streamed source and saved subset. The analysis does not propagate ACS sampling uncertainty into its model-based intervals; adjacent five-year windows overlap by one year.
+
+3. **Vote-mode aggregation.** A reporting-unit party's TOTAL row supersedes component voting modes; components are summed only when no total is available. Repeated South Carolina 2024 component labels are excluded from addition because TOTAL rows exist. Reported all-candidate totals are counted once per reporting unit. These decisions avoid counting the same votes multiple times.
+
+4. **North Carolina 2024 validation.** MEDSL has four components per major candidate with missing mode labels. Their sums were checked against the original [NCSBE precinct results](https://www.ncsbe.gov/results-data/election-results/historical-election-results-data): all 200 county-party totals across the 100 counties match exactly. The downloaded results ZIP and detailed comparison remain with the project.
+
+5. **Kansas City and Jackson County.** Kansas City's separate election-authority totals are combined with the outside-city Jackson County totals to match the full Census county, following the [Kansas City Election Board jurisdiction FAQ](https://kceb.org/board/faq/). Voting modes are selected within each authority before aggregation, and original reporting-unit identifiers are preserved in the audit.
+
+6. **County boundaries and incomplete data.** Connecticut is excluded because its county-equivalent geography changed. Bedford County and the former independent city of Bedford are excluded because of their merger. Shannon/Oglala Lakota is harmonized across its name and FIPS-code change. Two additional counties lack a usable income estimate in at least one wave and are excluded from the balanced panel: Rio Arriba, New Mexico, and Loving, Texas. Missing covariates are not imputed. Detailed exclusions are saved in the sample-flow and missing-covariate audits.
+
+7. **Unemployment source.** Previous-year unemployment rates come from the [USDA county-level data file](https://ers.usda.gov/data-products/county-level-data-sets/county-level-data-sets-download-data), based on BLS Local Area Unemployment Statistics. The years are 2011, 2015, 2019, and 2023. This is a local labor-market measure, not an estimate of the causal effect of unemployment on voting.
+
+8. **Metropolitan classification.** The [USDA 2003 Rural-Urban Continuum Codes](https://ers.usda.gov/data-products/rural-urban-continuum-codes) define baseline metro counties as codes 1-3 and nonmetro counties as codes 4-9. Fixing this classification avoids introducing reclassification as a changing covariate, but it is not a claim that every county's metropolitan status remained unchanged through 2024.
+
+9. **Income adjustment.** Median household income is converted into 2022 dollars using annual U.S. CPI values from the [World Bank CPI series](https://data.worldbank.org/indicator/FP.CPI.TOTL?locations=US). The direct BLS file was inaccessible during collection. This provides a common national price scale, not a county-specific cost-of-living adjustment. ACS five-year income measures are expressed in their release year's dollars before this additional rescaling.
+
+10. **Extent of source validation.** Exact source URLs, versions, and hashes are retained in `sources.csv` and the raw-source sidecars. The North Carolina comparison is an independent official vote-total check; independent certification against every official state return is not claimed. Source-hash validation establishes that local snapshots match their recorded downloads, rather than independently certifying every underlying observation.
+
+## Sample Decisions
+
+The table below retains the sample-flow accounting previously placed in the data section. Counts refer to county-election records, not unique counties. An otherwise eligible record can be excluded because its county lacks a complete four-election panel.
+
+```{r sample-flow, results='asis'}
+flow <- as.data.table(sample_flow)[, .(Observations = sum(N)), by = exclusion_reason]
+setnames(flow, "exclusion_reason", "Sample decision")
+report_table(flow, "Observed county-election records and primary-sample decisions", digits = 0)
+```
+
+## Variation in the Random Components
+
+Each variance below is estimated across the full study period. For example, the state standard deviation describes the spread of persistent state offsets, and the state-election standard deviation describes the spread of temporary state departures. They are not election-specific shifts or percentage-point effects. The annual adjustments in the main text answer the separate question of how the modeled time components differ from 2012.
+
+```{r variance-components, results='asis'}
+vc_display <- variance_components %>% transmute(
+  Component = case_when(grp == "Residual" ~ "Remaining error",
+    grp == "state" ~ "Persistent state baseline",
+    grp == "state_year" ~ "State-election departure",
+    var1 == "cycle" ~ "County trend per election cycle",
+    TRUE ~ "County baseline"),
+  Variance = vcov, SD = sdcor)
+report_table(vc_display, "Spread of M5 random components on the transformed share scale", digits = 4)
+```
+
+```{r reproducibility-audit, include=FALSE}
+writeLines(capture.output(sessionInfo()), file.path(project_root, "output/logs/report_sessionInfo.txt"))
+write.csv(data.frame(Package = c("lme4", "ggplot2", "rmarkdown", "knitr", "data.table", "readxl"),
+                    Version = vapply(c("lme4", "ggplot2", "rmarkdown", "knitr", "data.table", "readxl"),
+                                     function(x) as.character(packageVersion(x)), character(1))),
+          file.path(project_root, "output/logs/package_versions.csv"), row.names = FALSE)
+```
