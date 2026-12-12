@@ -851,6 +851,11 @@ Conditioning on 2018 social vulnerability changes the small 2020 to 2024 increas
 
 \clearpage
 
+# Code
+The complete R code used for this analysis can be found here:
+
+[GitHub Repository](https://github.com/FelixYLiu/STAT-35800-Statistical-Applications/blob/main/Final%20Projects/code/analysis.Rmd)
+
 # Sources
 
 - Gethin, Amory, Clara Martínez-Toledano, and Thomas Piketty (2022). [Brahmin Left Versus Merchant Right: Changing Political Cleavages in 21 Western Democracies, 1948–2020](https://doi.org/10.1093/qje/qjab036). *The Quarterly Journal of Economics*, 137(1), 1–48.
